@@ -4,7 +4,11 @@ Builds the **Ubuntu Server golden images** for the homelab — Proxmox templates
 every non-Talos Linux VM is cloned from.
 
 The build runs **unattended, nightly, on `ubuntu1`**, so a freshly cloned VM is current
-the moment it hits the wire, with the standard site config already in place.
+the moment it hits the wire, with the standard site config already in place. The schedule
+is two systemd timers managed by `ansible-homelab` (`playbooks/scheduled_jobs.yml`,
+`inventory/host_vars/ubuntu1.yml`): `job-packer-build-resolute.timer` at 10:00 and
+`job-packer-build-noble.timer` at 12:00 America/Chicago, run as `matt`, sharing one lock
+so the two never overlap.
 
 | Release | Template | Build slots (VMID rotates) |
 |---------|----------|----------------------------|
@@ -173,6 +177,28 @@ VM down cleanly.
 
 ## Debugging a failed build
 
+**Start with the nightly run's log.** Every line of each nightly run is in Loki
+(homelab-gitops ADR-0045), one stream per release. In Grafana Explore, datasource
+`loki-standalone`:
+
+```logql
+{instance="ubuntu1", task="packer-build", variant="noble"}
+{task="packer-build"} |= "event=end" | logfmt | status="fail"
+```
+
+On `ubuntu1` itself: `journalctl -t job-packer-build@noble`. Each run opens with
+`event=start` and closes with `event=end … status= exit= duration_s=`.
+
+**Boot phase** (the VM never reaches the installer). The log shows `Typing the boot
+command`, then nothing until `Timeout waiting for SSH` 90 minutes later. The VM is
+destroyed by then, so read its metrics instead: `pve_disk_read_bytes_total`,
+`pve_memory_usage_bytes` and `pve_network_transmit_bytes_total` for `id="qemu/<vmid>"`
+in Mimir. A healthy build reads gigabytes and uses ~1.9 GB of RAM within two minutes.
+On 2026-11-29 Noble (9101) stayed flat at 17 MB read, ~70 MB RAM, zero bytes sent and one
+vCPU pegged: stuck at the GRUB prompt or early kernel, most likely a dropped keystroke
+in `vm_boot_command`. To watch one live, run with `PACKER_ON_ERROR=ask` and open the
+Proxmox console.
+
 Because the build user's password is a per-run `uuidv4` that is never stored, a failed
 build cannot normally be logged into. How you diagnose one depends on **which phase**
 failed — and the two phases need different tools.
@@ -240,17 +266,15 @@ was set but referenced by nothing, which silently left the build user in every c
   four `check_mk_*` lines are now unrecognized by `variables.pkr.hcl` and must be deleted
   from `/home/matt/code/ubuntu-packer/sensitive.pkrvars.hcl` by hand before the next
   nightly run, or `packer validate` fails on an undeclared variable.
-- **The nightly schedule lives in the crontab, not this repo.** It runs from matt's
-  crontab on `ubuntu1` (`cronitor exec <key> ./build.sh <release>`, releases 2h apart so
-  the fixed build IP never collides). The schedule is host config and would ideally move to
-  an `ansible-homelab`-managed systemd timer.
 - **Nothing reconciles the checkout at `/home/matt/code/ubuntu-packer` on `ubuntu1`.**
-  Merging here does not deploy; the nightly cron runs whatever that working copy
+  Merging here does not deploy; the nightly timers run whatever that working copy
   happens to contain. It ran two days of builds against a Jul 23 copy after
   `800fb77` added the Uptime Kuma heartbeat, so both Packer monitors read DOWN in
-  Kuma while Cronitor read passing. Until the timer move above lands, **`git pull`
-  on ubuntu1 is part of shipping a `build.sh` change** — verify with
-  `git -C /home/matt/code/ubuntu-packer log --oneline -1` against this repo's HEAD.
+  Kuma while Cronitor read passing, and on 2026-11-30 it was still at `3c46598`,
+  without `227def5` (multipath dropped, 2026-09-10). Moving the schedule to timers
+  did not change this: **`git pull` on ubuntu1 is part of shipping any change here**.
+  Verify with `git -C /home/matt/code/ubuntu-packer log --oneline -1` against this
+  repo's HEAD.
 - **Consider key-based auth for the build user**, removing password auth from the
   installer entirely.
 - **Stale branches.** This repo now works trunk-based on `main`. `develop` is 25 commits
